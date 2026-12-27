@@ -4,31 +4,32 @@
 **Method:** Live inference testing with actual API calls  
 **Status:** ✅ These models have been confirmed to respond to queries successfully
 
+The web app merges these verified model IDs into the live provider catalog, and uses
+them as a fallback when a provider's model-list endpoint is unavailable.
+
+The Gemini dropdown also includes the models listed in `additional_models.json`.
+Those entries are selectable but have not been verified by the inference tests in
+this document; actual availability depends on Google's API access and model status.
+
 ---
 
 ## 🎯 Summary
 
 | Provider | Working Models | Recommended Default |
 |:---------|:-------------:|:--------------------|
-| **NVIDIA NIM** | **5 models** | `nvidia/nemotron-3.5-lightning-30b-a3b` |
+| **NVIDIA NIM** | **4 models** | `nvidia/nemotron-3.5-lightning-30b-a3b` |
 | **Google Gemini** | **5 models** | `gemini-3.1-flash-lite` |
-| **Total** | **10 models** | — |
+| **Total** | **9 models** | — |
 
 ---
 
-## 🟢 NVIDIA NIM - Verified Working Models (5)
+## 🟢 NVIDIA NIM - Verified Working Models (4)
 
 ### ⭐ General Purpose & Recommended
 **`nvidia/nemotron-3.5-lightning-30b-a3b`** ✅ **DEFAULT**
 - **Status:** Fully working, fast response
 - **Use Case:** General purpose chat, coding, reasoning
 - **Response Example:** "Here's a thinking process: 1..."
-
-### Vision Models
-**`meta/llama-3.2-11b-vision-instruct`** ✅
-- **Status:** Fully working
-- **Use Case:** Vision + text understanding
-- **Response Example:** "Hello."
 
 ### Specialized Models
 **`nvidia/nemotron-3.5-content-safety`** ✅
@@ -91,7 +92,7 @@ Out of **125 models** listed in the provider APIs:
 
 - **Google Gemini:** Only **5 out of 45** models work reliably
   - Most models return `503 High Demand` or `429 Rate Limited`
-  - Models like `gemini-2.5-flash`, `gemini-2.5-pro`, `gemini-3-flash-preview` are **experiencing high demand**
+  - Older model IDs may be unavailable to new users or temporarily overloaded
   - Only the "lite" variants are consistently available
 
 ### Recommendations
@@ -113,7 +114,7 @@ Out of **125 models** listed in the provider APIs:
 
 ## 🔧 Update web_app.py Model Lists
 
-Based on verified working models, update your `web_app.py` to only show these 10 models in the dropdowns to avoid user confusion when selecting non-working models.
+Based on verified working models, update your `web_app.py` to only show these 9 models in the dropdowns to avoid user confusion when selecting non-working models.
 
 ### Recommended Default Configuration:
 ```javascript
@@ -121,7 +122,6 @@ Based on verified working models, update your `web_app.py` to only show these 10
 const verifiedModels = {
     "nvidia-nim": [
         "nvidia/nemotron-3.5-lightning-30b-a3b",  // Default
-        "meta/llama-3.2-11b-vision-instruct",
         "nvidia/nemotron-3.5-content-safety",
         "nvidia/nemotron-parse-2.0",
         "nvidia/riva-translate-4b-instruct-v2"
@@ -151,7 +151,7 @@ const verifiedModels = {
 ## 🚀 Next Steps
 
 1. ✅ Use `verified_working_models.json` as the source of truth
-2. ✅ Update `web_app.py` model dropdowns to show only these 10 models
+2. ✅ Update `web_app.py` model dropdowns to show only these 9 models
 3. ✅ Set `nvidia/nemotron-3.5-lightning-30b-a3b` as the default model
 4. ⚠️ Monitor Google Gemini availability (503 errors indicate temporary overload)
 5. 📧 Contact NVIDIA support to enable more models if needed

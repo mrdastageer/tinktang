@@ -2,28 +2,21 @@
 
 ## 🎉 ThinkTank is Ready!
 
-ThinkTank has been successfully set up and is running on your system.
+ThinkTank can be started locally using the web interface or command-line interface.
 
 ## 🚀 How to Run ThinkTank
 
 ### Option 1: Web Interface (Recommended)
-The Streamlit web interface is currently running at:
-- **Local URL:** http://localhost:8501
-- **Network URL:** http://10.69.39.94:8501
-
-Just open your browser and navigate to http://localhost:8501
-
-To restart the web interface:
+From the project directory, start the browser interface:
 ```bash
-cd C:\Users\harih\ThinkTank
-source venv/Scripts/activate
-streamlit run app.py
+venv\Scripts\activate
+python web_app.py
 ```
+Then open http://localhost:8505 and sign in with Firebase Authentication.
 
 ### Option 2: Command Line Interface (CLI)
 ```bash
-cd C:\Users\harih\ThinkTank
-source venv/Scripts/activate
+venv\Scripts\activate
 python main.py
 ```
 
@@ -31,13 +24,14 @@ Then enter your queries when prompted.
 
 ## 🧠 What ThinkTank Does
 
-ThinkTank is a Multi-Agent System where 5 specialized AI agents collaborate:
+ThinkTank is a Multi-Agent System where 6 specialized AI agents collaborate:
 
 1. **📋 Planner** - Breaks down your query into subtasks
 2. **🔍 Researcher** - Gathers relevant information
 3. **✍️ Executor** - Creates initial draft responses
-4. **🎯 Critic** - Reviews and scores quality (must score 7+/10)
-5. **🎭 Orchestrator** - Finalizes the polished output
+4. **📊 Analyst** - Validates supplied data and plans useful visuals
+5. **🎯 Critic** - Reviews relevance, accuracy, and quality
+6. **🎭 Orchestrator** - Synthesizes the final response
 
 ## 📝 Example Queries
 
@@ -46,12 +40,13 @@ Try asking ThinkTank:
 - "Write a business plan for a coffee shop"
 - "Create a study guide for machine learning basics"
 - "Explain blockchain technology to a 10-year-old"
+- "Compare these monthly values: paste a CSV block or upload a CSV to plot them"
 
 ## ⚙️ Configuration
 
 Your configuration is in `.env`:
-- Currently using **demo mode** (works without API keys)
-- To use Google Gemini: Add your API key to `.env`
+- Add a provider key such as `GOOGLE_API_KEY`, `NVIDIA_API_KEY`, or `OPENROUTER_API_KEY`
+- OpenRouter defaults to `openai/gpt-4o-mini`; set `OPENROUTER_MODEL` to select another model
 - Quality threshold: 7/10 (adjustable in `utils/config.py`)
 - Max revision attempts: 3
 
@@ -74,6 +69,8 @@ ThinkTank/
 ✅ Web + CLI interfaces  
 ✅ Configurable quality thresholds  
 ✅ Works with multiple LLM providers  
+✅ Responsive Markdown, Mermaid diagrams, and validated data charts  
+✅ Optional Gemini-generated illustrations when useful  
 
 ## 🔧 Troubleshooting
 

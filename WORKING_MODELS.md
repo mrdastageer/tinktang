@@ -18,7 +18,7 @@
 ### Meta Models
 - `meta/llama2-70b`
 - `meta/codellama-70b`
-- `meta/llama-3.2-11b-vision-instruct`
+- `meta/llama-3.2-11b-vision-instruct` (retired on 2026-11-05; no longer available)
 - `meta/llama-3.2-90b-vision-instruct`
 - `meta/muse-glimmer-30b`
 
@@ -102,8 +102,6 @@
 - `gemini-3.8-flash`
 
 ### Gemini 2.5 Series
-- `gemini-2.5-flash`
-- `gemini-2.5-pro`
 - `gemini-2.5-flash-lite`
 - `gemini-2.5-flash-image`
 

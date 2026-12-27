@@ -18,8 +18,7 @@ logger = logging.getLogger(__name__)
 PROVIDER_ENV_MAP = {
     "google-gemini": "GOOGLE_API_KEY",
     "nvidia-nim": "NVIDIA_API_KEY",
-    "omniroute": "OMNIROUTE_API_KEY",
-    "meta-model-api": "MODEL_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
 }
 
 
@@ -44,8 +43,8 @@ class SecureKeyManager:
         key = key.strip()
 
         if provider == "google-gemini":
-            if not key.startswith("AIza"):
-                return False, "Google Gemini key must start with 'AIza'"
+            if not key.startswith(("AIza", "AQ.")):
+                return False, "Google Gemini key must start with 'AIza' or 'AQ.'"
             if len(key) < 35:
                 return False, "Google Gemini key is too short"
 
@@ -55,13 +54,9 @@ class SecureKeyManager:
             if len(key) < 35:
                 return False, "NVIDIA NIM key is too short"
 
-        elif provider == "omniroute":
-            if len(key) < 1:
-                return False, "OmniRoute API key is empty"
-
-        elif provider == "meta-model-api":
-            if len(key) < 1:
-                return False, "Meta Model API key is empty"
+        elif provider == "openrouter":
+            if not key.startswith("sk-or-"):
+                return False, "OpenRouter key must start with 'sk-or-'"
 
         else:
             return False, f"Unknown provider: {provider}"
@@ -139,8 +134,12 @@ class SecureKeyManager:
         # 2. Check if a key string was directly supplied
         if api_key:
             for prov in PROVIDER_ENV_MAP:
-                prefix = "AIza" if prov == "google-gemini" else "nvapi-"
-                if prov == "omniroute" or api_key.strip().startswith(prefix):
+                prefixes = {
+                    "google-gemini": ("AIza", "AQ."),
+                    "nvidia-nim": ("nvapi-",),
+                    "openrouter": ("sk-or-",),
+                }
+                if api_key.strip().startswith(prefixes[prov]):
                     if not model_name:
                         model_name = self._get_default_model(prov)
                     return prov, model_name
@@ -154,19 +153,17 @@ class SecureKeyManager:
                 return prov, model_name
 
         raise ValueError(
-            "No valid API key found. Configure GOOGLE_API_KEY, NVIDIA_API_KEY, or OMNIROUTE_API_KEY."
+            "No valid API key found. Configure GOOGLE_API_KEY, NVIDIA_API_KEY, or OPENROUTER_API_KEY."
         )
 
     def _get_default_model(self, provider: str) -> str:
         """Get default model for provider."""
         if provider == "google-gemini":
-            return os.getenv("MODEL_NAME", "gemini-3-flash-preview")
+            return os.getenv("MODEL_NAME", "gemini-3.1-flash-lite")
         elif provider == "nvidia-nim":
             return os.getenv("NVIDIA_MODEL_NAME", "nvidia/nemotron-3.5-lightning-30b-a3b")
-        elif provider == "omniroute":
-            return os.getenv("OMNIROUTE_MODEL", os.getenv("ANTHROPIC_MODEL", "ThinkTank"))
-        elif provider == "meta-model-api":
-            return os.getenv("META_MUSE_MODEL", "muse-spark-1.1")
+        elif provider == "openrouter":
+            return os.getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini")
         else:
             raise ValueError(f"No default model for unsupported provider '{provider}'")
 

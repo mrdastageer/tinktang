@@ -19,15 +19,11 @@ class Config:
     GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
     NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY")
     NVIDIA_BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
-    MODEL_NAME = os.getenv("MODEL_NAME", "gemini-pro")
+    MODEL_NAME = os.getenv("MODEL_NAME", "gemini-3.1-flash-lite")
     NVIDIA_MODEL_NAME = os.getenv("NVIDIA_MODEL_NAME", "nvidia/nemotron-3.5-lightning-30b-a3b")
-    _omniroute_base_url = os.getenv("OMNIROUTE_BASE_URL", os.getenv("ANTHROPIC_BASE_URL", "http://localhost:20128")).rstrip("/")
-    OMNIROUTE_BASE_URL = _omniroute_base_url if _omniroute_base_url.endswith("/v1") else _omniroute_base_url + "/v1"
-    OMNIROUTE_API_KEY = os.getenv("OMNIROUTE_API_KEY", os.getenv("ANTHROPIC_AUTH_TOKEN"))
-    OMNIROUTE_MODEL = os.getenv("OMNIROUTE_MODEL", os.getenv("ANTHROPIC_MODEL", "ThinkTank"))
-    META_MODEL_API_KEY = os.getenv("MODEL_API_KEY", os.getenv("META_MODEL_API_KEY"))
-    META_MODEL_API_BASE_URL = os.getenv("META_MODEL_API_BASE_URL", "https://api.meta.ai/v1").rstrip("/")
-    META_MUSE_MODEL = os.getenv("META_MUSE_MODEL", "muse-spark-1.1")
+    OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+    OPENROUTER_BASE_URL = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
+    OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini")
     FIREBASE_API_KEY = os.getenv("FIREBASE_API_KEY")
     FIREBASE_AUTH_DOMAIN = os.getenv("FIREBASE_AUTH_DOMAIN")
     FIREBASE_PROJECT_ID = os.getenv("FIREBASE_PROJECT_ID")
@@ -54,10 +50,8 @@ class Config:
             return cls.GOOGLE_API_KEY
         elif provider == "nvidia-nim":
             return cls.NVIDIA_API_KEY
-        elif provider == "omniroute":
-            return cls.OMNIROUTE_API_KEY
-        elif provider == "meta-model-api":
-            return cls.META_MODEL_API_KEY
+        elif provider == "openrouter":
+            return cls.OPENROUTER_API_KEY
         else:
             return None
 
@@ -67,15 +61,15 @@ class Config:
         success, message = cls.key_manager.add_api_key(provider, key)
         if success:
             # Update environment variable
-            env_var = "MODEL_API_KEY" if provider == "meta-model-api" else f"{provider.upper()}_API_KEY"
+            env_var = f"{provider.upper()}_API_KEY"
             os.environ[env_var] = key
             # Update class variable
             if provider == "google-gemini":
                 cls.GOOGLE_API_KEY = key
             elif provider == "nvidia-nim":
                 cls.NVIDIA_API_KEY = key
-            elif provider == "meta-model-api":
-                cls.META_MODEL_API_KEY = key
+            elif provider == "openrouter":
+                cls.OPENROUTER_API_KEY = key
         return success
 
     @classmethod
@@ -104,7 +98,7 @@ class Config:
         success, message = cls.key_manager.remove_api_key(provider)
         if success:
             # Remove from environment variables
-            env_var = "MODEL_API_KEY" if provider == "meta-model-api" else f"{provider.upper()}_API_KEY"
+            env_var = f"{provider.upper()}_API_KEY"
             if env_var in os.environ:
                 del os.environ[env_var]
             # Update class variable
@@ -112,8 +106,8 @@ class Config:
                 cls.GOOGLE_API_KEY = None
             elif provider == "nvidia-nim":
                 cls.NVIDIA_API_KEY = None
-            elif provider == "meta-model-api":
-                cls.META_MODEL_API_KEY = None
+            elif provider == "openrouter":
+                cls.OPENROUTER_API_KEY = None
         return success
 
     @classmethod
@@ -122,14 +116,14 @@ class Config:
         success, message = cls.key_manager.rotate_key(provider, new_key)
         if success:
             # Update environment variable and class variable
-            env_var = "MODEL_API_KEY" if provider == "meta-model-api" else f"{provider.upper()}_API_KEY"
+            env_var = f"{provider.upper()}_API_KEY"
             os.environ[env_var] = new_key
             if provider == "google-gemini":
                 cls.GOOGLE_API_KEY = new_key
             elif provider == "nvidia-nim":
                 cls.NVIDIA_API_KEY = new_key
-            elif provider == "meta-model-api":
-                cls.META_MODEL_API_KEY = new_key
+            elif provider == "openrouter":
+                cls.OPENROUTER_API_KEY = new_key
         return success
 
     @classmethod
@@ -138,8 +132,8 @@ class Config:
         problems = []
 
         # Check required environment variables
-        if not cls.GOOGLE_API_KEY and not cls.NVIDIA_API_KEY and not cls.OMNIROUTE_API_KEY and not cls.META_MODEL_API_KEY:
-            problems.append("No API key configured. Set GOOGLE_API_KEY, NVIDIA_API_KEY, OMNIROUTE_API_KEY, or MODEL_API_KEY in .env")
+        if not cls.GOOGLE_API_KEY and not cls.NVIDIA_API_KEY and not cls.OPENROUTER_API_KEY:
+            problems.append("No API key configured. Set GOOGLE_API_KEY, NVIDIA_API_KEY, or OPENROUTER_API_KEY in .env")
 
         # Check temperature range
         if cls.TEMPERATURE < 0.0 or cls.TEMPERATURE > 1.0:

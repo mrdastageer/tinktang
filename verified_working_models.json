@@ -1,8 +1,7 @@
 {
   "nvidia-nim": [
-    "meta/llama-3.2-11b-vision-instruct",
-    "nvidia/nemotron-3.5-content-safety",
     "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "nvidia/nemotron-3.5-content-safety",
     "nvidia/nemotron-parse-2.0",
     "nvidia/riva-translate-4b-instruct-v2"
   ],

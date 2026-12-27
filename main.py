@@ -1,7 +1,10 @@
 from crewai import Crew, LLM
 import json
+import logging
 import re
+import socket
 import time
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from utils.config import Config
@@ -12,46 +15,187 @@ from agents.executor import create_executor_agent
 from agents.critic import create_critic_agent
 from agents.orchestrator import create_orchestrator_agent
 from agents.quick_response import create_quick_response_agent
+from agents.analyst import create_analyst_agent
 from tasks.task_definitions import *
+from utils.chart_data import DatasetError, build_chart_spec, parse_visual_analysis
+
+logger = logging.getLogger(__name__)
+_VERIFIED_MODEL_CATALOG_PATH = Path(__file__).resolve().with_name("verified_working_models.json")
+_ADDITIONAL_MODEL_CATALOG_PATH = Path(__file__).resolve().with_name("additional_models.json")
+_EXCLUDED_GEMINI_MODELS = {
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash-preview-tts",
+    "gemini-2.5-pro-preview-tts",
+}
 
 _FULL_PIPELINE_PATTERNS = (
     r"\b(?:research|compare|contrast|analy[sz]e|evaluate|assess|investigate|audit|plan|design|architect|break down)\b",
     r"\b(?:in[- ]depth|comprehensive|detailed|step[- ]by[- ]step|with (?:sources|citations|evidence)|pros and cons|trade[- ]offs)\b",
-    r"\bfirst\b.*\bthen\b|\bafter that\b|\band then\b",
+    r"\bfirst\b.*\bthen\b|\bafter that\b|\bthen\b",
     r"\b(?:instagram|canva|campaign|poster|brochure|presentation|itinerary|proposal|business plan)\b",
 )
 
 _SIMPLE_QUERY_PATTERNS = (
-    r"(?:hi|hello|hey|howdy|yo)(?: there)?",
+    r"(?:h+i+|h+e+l+o+|h+e+y+|howdy|y+o+)(?: there)?",
     r"(?:hi|hello|hey)(?: there)? (?:how are you(?: doing| today)?|how's it going|what's up)",
     r"(?:how are you(?: doing| today)?|how's it going|what's up|how have you been)",
     r"(?:good morning|good afternoon|good evening)(?: there)?",
     r"(?:thanks|thank you|thx)(?: so much)?",
     r"(?:bye|goodbye|see you(?: later)?|good night)",
     r"(?:what is|what's|who is|who's|where is|when is|how many|how much)\b.+",
+    r"(?:who are you|what are you)(?:\b.*)?",
     r"what does .+ mean",
     r"(?:define|calculate|solve|translate|convert|spell)\b.+",
+    r"(?:explain|describe|teach me|how does|why does|how do|why do)\b.+",
     r"(?:write|draft|create)\b.{0,80}\b(?:short|brief|one[- ]sentence|birthday message|greeting|caption)\b",
 )
 
+_GRAPH_REQUEST_PATTERN = re.compile(
+    r"\b(?:plot|visuali[sz]e)\b|"
+    r"\b(?:make|create|generate|draw|show|display|build|include|provide|need|want|compare)\b"
+    r".{0,40}\b(?:chart|graph|plot|visuali[sz]ation)\b",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_VISUAL_REQUEST_PATTERN = re.compile(
+    r"\b(?:image|illustration|picture|diagram|flowchart|block diagram|infographic|draw)\b",
+    flags=re.IGNORECASE,
+)
+_VISUAL_TOPIC_PATTERN = re.compile(
+    r"\b(?:solar system|human digestion|digestive system|computer networking|"
+    r"network architecture|software architecture|system architecture|"
+    r"multi[- ]agent system|data flow)\b",
+    flags=re.IGNORECASE,
+)
+_IDENTITY_QUERY_PATTERN = re.compile(
+    r"(?:"
+    r"what(?:\s+is|'s)\s+(?:your|ur)\s+name"
+    r"|wht\s+is\s+(?:your|ur)\s+name"
+    r"|who\s+are\s+you"
+    r"|what\s+are\s+you"
+    r"|what\s+should\s+i\s+call\s+you"
+    r"|tell\s+me\s+(?:your|ur)\s+name"
+    r")",
+    flags=re.IGNORECASE,
+)
 
-def requires_full_pipeline(query):
-    normalized_query = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9'()+*/%.\-=\s]", " ", str(query).lower())).strip()
-    if not normalized_query:
+
+def requires_full_pipeline(query, dataset=None):
+    query = str(query or "").strip()
+    if not query:
         return False
-    if len(normalized_query.split()) >= 12:
+    if dataset is not None:
         return True
-    if any(re.search(pattern, normalized_query) for pattern in _FULL_PIPELINE_PATTERNS):
+    if any(re.search(pattern, query, flags=re.IGNORECASE | re.DOTALL) for pattern in _FULL_PIPELINE_PATTERNS):
         return True
-    if re.fullmatch(r"(?:(?:what is|calculate|solve)\s+)?[\d\s()+\-*/%.=]+\??", normalized_query):
+    return not any(re.search(pattern, query, flags=re.IGNORECASE | re.DOTALL) for pattern in _SIMPLE_QUERY_PATTERNS)
+
+
+def _visual_analysis_required(query, dataset=None):
+    if dataset is not None:
+        return True
+    if _graph_requested(query):
         return False
-    return not any(re.fullmatch(pattern, normalized_query) for pattern in _SIMPLE_QUERY_PATTERNS)
+    return bool(
+        _VISUAL_REQUEST_PATTERN.search(str(query or ""))
+        or _VISUAL_TOPIC_PATTERN.search(str(query or ""))
+    )
+
+
+def _graph_requested(query):
+    return bool(
+        re.match(r"\s*(?:chart|graph)\b", str(query or ""), flags=re.IGNORECASE)
+        or _GRAPH_REQUEST_PATTERN.search(str(query or ""))
+    )
+
+
+def _is_identity_query(query):
+    normalized_query = re.sub(
+        r"\s+",
+        " ",
+        re.sub(r"[^a-z0-9'\s]", " ", str(query).lower()),
+    ).strip()
+    return bool(_IDENTITY_QUERY_PATTERN.fullmatch(normalized_query))
+
+
+_MISSING_GRAPH_DATA_MESSAGE = (
+    "No graph was generated because no numerical dataset was supplied. "
+    "Add a Markdown table, a CSV block, or upload a CSV; ThinkTank will not invent values."
+)
+_LLM_TRANSIENT_MAX_ATTEMPTS = 3
+_EMPTY_LLM_RESPONSE_ERROR = "Invalid response from LLM call - None or empty."
+
+
+def _is_retryable_llm_error(error):
+    seen = set()
+    current = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        code = getattr(current, "code", None)
+        status_code = getattr(current, "status_code", None)
+        response = getattr(current, "response", None)
+        response_status = getattr(response, "status_code", None)
+        if code in (503, "503") or status_code == 503 or response_status == 503:
+            return True
+        if isinstance(current, (ConnectionError, socket.gaierror, TimeoutError)):
+            return True
+        if "getaddrinfo failed" in str(current).lower():
+            return True
+        if isinstance(current, ValueError) and str(current) == _EMPTY_LLM_RESPONSE_ERROR:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _is_network_error(error):
+    seen = set()
+    current = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (ConnectionError, socket.gaierror, TimeoutError)):
+            return True
+        if "getaddrinfo failed" in str(current).lower():
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _kickoff_with_transient_retry(crew, stage):
+    for attempt in range(_LLM_TRANSIENT_MAX_ATTEMPTS):
+        try:
+            return crew.kickoff()
+        except Exception as error:
+            if not _is_retryable_llm_error(error):
+                raise
+            if attempt == _LLM_TRANSIENT_MAX_ATTEMPTS - 1:
+                if isinstance(error, ValueError) and str(error) == _EMPTY_LLM_RESPONSE_ERROR:
+                    raise RuntimeError(
+                        "The model returned an empty response after retries. "
+                        "Try again or select another model."
+                    ) from error
+                if _is_network_error(error) and not isinstance(error, ConnectionError):
+                    raise ConnectionError(
+                        "Could not resolve or connect to the selected AI provider. "
+                        "Check your internet connection, DNS/proxy settings, and try again."
+                    ) from error
+                raise
+            delay = 2 ** attempt
+            logger.warning(
+                "%s stage received a transient LLM failure; retrying attempt %s/%s in %s seconds.",
+                stage,
+                attempt + 2,
+                _LLM_TRANSIENT_MAX_ATTEMPTS,
+                delay,
+            )
+            time.sleep(delay)
+    raise RuntimeError("LLM retry loop completed without a result.")
 
 class PipelineResult:
     """Structured result object for pipeline outputs"""
     def __init__(self, query, plan=None, research=None, draft=None,
                  critique=None, final_score=None, revision_count=0,
-                 final_output=None, elapsed_seconds=0.0, success=True):
+                 final_output=None, elapsed_seconds=0.0, success=True,
+                 chart=None, illustration_plan=None, visual_message=None):
         self.query = query
         self.plan = plan
         self.research = research
@@ -62,6 +206,9 @@ class PipelineResult:
         self.final_output = final_output
         self.elapsed_seconds = elapsed_seconds
         self.success = success
+        self.chart = chart
+        self.illustration_plan = illustration_plan
+        self.visual_message = visual_message
 
 class ThinkTank:
     AGENT_FACTORY_MAP = {
@@ -71,6 +218,7 @@ class ThinkTank:
         "critic": create_critic_agent,
         "orchestrator": create_orchestrator_agent,
         "quick_response_agent": create_quick_response_agent,
+        "analyst": create_analyst_agent,
     }
     _LLM_CACHE = {}
 
@@ -96,6 +244,7 @@ class ThinkTank:
         self.executor = self._create_agent("executor")
         self.critic = self._create_agent("critic")
         self.orchestrator = self._create_agent("orchestrator")
+        self.analyst = self._create_agent("analyst")
         self.quick_response_agent = self._create_agent("quick_response_agent")
 
         if self.provider == "nvidia-nim":
@@ -105,6 +254,7 @@ class ThinkTank:
                 self.executor,
                 self.critic,
                 self.orchestrator,
+                self.analyst,
                 self.quick_response_agent,
             ):
                 agent.use_system_prompt = False
@@ -161,10 +311,8 @@ class ThinkTank:
             return Config.GOOGLE_API_KEY
         if provider == "nvidia-nim":
             return Config.NVIDIA_API_KEY
-        if provider == "omniroute":
-            return Config.OMNIROUTE_API_KEY
-        if provider == "meta-model-api":
-            return Config.META_MODEL_API_KEY
+        if provider == "openrouter":
+            return Config.OPENROUTER_API_KEY
         return None
 
     def _llm_cache_key(self, provider, model_name, api_key=None):
@@ -172,14 +320,15 @@ class ThinkTank:
         safe_model = model_name or self.model
         if provider == "google-gemini":
             safe_model = safe_model if safe_model.startswith("gemini/") else f"gemini/{safe_model}"
-        elif provider in {"nvidia-nim", "omniroute", "meta-model-api"}:
+        elif provider == "openrouter":
+            safe_model = f"openrouter/{safe_model}"
+        elif provider == "nvidia-nim":
             safe_model = f"openai/{safe_model}"
 
         base_url = {
             "google-gemini": None,
             "nvidia-nim": Config.NVIDIA_BASE_URL,
-            "omniroute": Config.OMNIROUTE_BASE_URL,
-            "meta-model-api": Config.META_MODEL_API_BASE_URL,
+            "openrouter": Config.OPENROUTER_BASE_URL,
         }.get(provider)
 
         return (provider, safe_model, base_url, api_key or self._get_provider_api_key_for(provider))
@@ -211,29 +360,19 @@ class ThinkTank:
                 timeout=90,
                 api_key=api_key
             )
-        elif provider == "omniroute":
+        elif provider == "openrouter":
             llm = LLM(
-                model=f"openai/{safe_model}",
-                base_url=Config.OMNIROUTE_BASE_URL,
+                model=f"openrouter/{safe_model}",
+                base_url=Config.OPENROUTER_BASE_URL,
                 temperature=Config.TEMPERATURE,
                 max_tokens=Config.MAX_TOKENS,
-                timeout=90,
-                api_key=api_key
-            )
-        elif provider == "meta-model-api":
-            llm = LLM(
-                model=f"openai/{safe_model}",
-                base_url=Config.META_MODEL_API_BASE_URL,
-                temperature=Config.TEMPERATURE,
-                max_tokens=max(Config.MAX_TOKENS, 8192),
-                reasoning_effort="minimal",
                 timeout=90,
                 api_key=api_key
             )
         else:
             raise ValueError(
                 f"Unsupported provider '{provider}'. "
-                "ThinkTank supports 'google-gemini', 'nvidia-nim', 'omniroute', and 'meta-model-api'."
+                "ThinkTank supports 'google-gemini', 'nvidia-nim', and 'openrouter'."
             )
 
         self._llm_cache[cache_key] = llm
@@ -269,22 +408,74 @@ class ThinkTank:
         )
         self.__dict__.update(replacement.__dict__)
 
+    @staticmethod
+    def _load_verified_models(provider):
+        try:
+            with _VERIFIED_MODEL_CATALOG_PATH.open(encoding="utf-8") as catalog_file:
+                catalog = json.load(catalog_file)
+        except (OSError, json.JSONDecodeError) as error:
+            logger.warning("Could not load verified model catalog: %s", error)
+            return []
+
+        models = catalog.get(provider, []) if isinstance(catalog, dict) else []
+        if not isinstance(models, list):
+            return []
+        return list(dict.fromkeys(
+            model.strip() for model in models
+            if isinstance(model, str) and model.strip()
+        ))
+
+    @staticmethod
+    def _load_additional_models(provider):
+        try:
+            with _ADDITIONAL_MODEL_CATALOG_PATH.open(encoding="utf-8") as catalog_file:
+                catalog = json.load(catalog_file)
+        except (OSError, json.JSONDecodeError) as error:
+            logger.warning("Could not load additional model catalog: %s", error)
+            return []
+
+        models = catalog.get(provider, []) if isinstance(catalog, dict) else []
+        if not isinstance(models, list):
+            return []
+        return list(dict.fromkeys(
+            model.strip() for model in models
+            if isinstance(model, str) and model.strip()
+        ))
+
+    @classmethod
+    def _load_selectable_models(cls, provider):
+        models = list(dict.fromkeys(
+            cls._load_verified_models(provider) + cls._load_additional_models(provider)
+        ))
+        if provider == "google-gemini":
+            models = [model for model in models if model not in _EXCLUDED_GEMINI_MODELS]
+        return models
+
+    def _catalog_failure_fallback(self, provider, reason):
+        models = self._load_selectable_models(provider)
+        if models:
+            logger.warning(
+                "Live model catalog unavailable for %s (%s); using local selectable models.",
+                provider,
+                reason,
+            )
+            return models
+        return None
+
     def list_available_models(self, provider):
         """Fetch usable model IDs from a configured provider endpoint."""
         api_key = self.api_key if provider == self.provider else Config.get_api_key(provider)
         if not api_key:
             raise ValueError(f"No API key configured for {provider}")
 
-        if provider == "omniroute":
-            return [Config.OMNIROUTE_MODEL]
-        if provider == "meta-model-api":
-            return [Config.META_MUSE_MODEL]
-
         if provider == "google-gemini":
             url = "https://generativelanguage.googleapis.com/v1beta/models"
             headers = {"x-goog-api-key": api_key}
         elif provider == "nvidia-nim":
             url = f"{Config.NVIDIA_BASE_URL.rstrip('/')}/models"
+            headers = {"Authorization": f"Bearer {api_key}"}
+        elif provider == "openrouter":
+            url = f"{Config.OPENROUTER_BASE_URL}/models"
             headers = {"Authorization": f"Bearer {api_key}"}
         else:
             raise ValueError(f"Unsupported provider: {provider}")
@@ -294,18 +485,39 @@ class ThinkTank:
             with urlopen(request, timeout=15) as response:
                 payload = json.loads(response.read().decode("utf-8"))
         except HTTPError as error:
+            fallback = self._catalog_failure_fallback(provider, f"HTTP {error.code}")
+            if fallback is not None:
+                return fallback
             raise RuntimeError(f"model list request failed with HTTP {error.code}") from error
         except URLError as error:
+            fallback = self._catalog_failure_fallback(provider, str(error.reason))
+            if fallback is not None:
+                return fallback
             raise RuntimeError(f"model list request failed: {error.reason}") from error
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            fallback = self._catalog_failure_fallback(provider, "invalid JSON response")
+            if fallback is not None:
+                return fallback
             raise RuntimeError("model list endpoint returned invalid JSON") from error
 
         if provider == "google-gemini":
-            return [
+            model_ids = [
                 model["name"].removeprefix("models/")
                 for model in payload.get("models", [])
                 if "generateContent" in model.get("supportedGenerationMethods", [])
             ]
+            models = list(dict.fromkeys(model_ids + self._load_selectable_models(provider)))
+            return [model for model in models if model not in _EXCLUDED_GEMINI_MODELS]
+
+        if provider == "openrouter":
+            non_chat_markers = {"audio", "embedding", "moderation", "transcribe", "tts", "whisper"}
+            model_ids = [
+                model["id"]
+                for model in payload.get("data", [])
+                if model.get("id")
+                and set(re.split(r"[^a-z0-9]+", model["id"].lower())).isdisjoint(non_chat_markers)
+            ]
+            return list(dict.fromkeys([Config.OPENROUTER_MODEL] + model_ids))
 
         non_chat_markers = {
             "embed", "embedding", "embeddings", "parse", "parser",
@@ -323,13 +535,123 @@ class ThinkTank:
             if (id_tokens | task_tokens).isdisjoint(non_chat_markers):
                 model_ids.append(model_id)
 
-        return model_ids
+        if provider == "nvidia-nim":
+            # NVIDIA's catalog may include models that are not enabled for this account.
+            # Only advertise models that have been verified with inference.
+            return self._load_verified_models(provider)
 
-    def process_query(self, user_query):
+        return list(dict.fromkeys(model_ids + self._load_verified_models(provider)))
+
+    @staticmethod
+    def _normalize_illustration_plan(value):
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise DatasetError("The illustration plan must be a JSON object.")
+
+        fields = {}
+        for field, limit in (
+            ("title", 120),
+            ("prompt", 2000),
+            ("alt_text", 500),
+            ("explanation", 500),
+        ):
+            content = value.get(field)
+            if not isinstance(content, str) or not content.strip() or len(content) > limit:
+                raise DatasetError(f"The illustration plan has an invalid {field}.")
+            fields[field] = content.strip()
+        return fields
+
+    def _analyze_visuals(self, draft, user_query, dataset, kickoff_stage):
+        task = create_analysis_task(
+            self.analyst,
+            user_query,
+            draft,
+            dataset=dataset,
+        )
+        crew = Crew(
+            agents=[self.analyst],
+            tasks=[task],
+            verbose=True,
+            max_rpm=10,
+        )
+        try:
+            raw_analysis = kickoff_stage("Analyst", crew)
+        except Exception as error:
+            logger.warning(
+                "Visual analysis failed (%s); continuing without visuals.",
+                type(error).__name__,
+            )
+            return (
+                None,
+                None,
+                "Visual analysis could not be completed; the text answer is still available.",
+            )
+        analysis = parse_visual_analysis(raw_analysis)
+        chart_message = analysis.get("chart_message")
+        if not isinstance(chart_message, str) or not chart_message.strip():
+            chart_message = None
+
+        chart = None
+        if dataset is None and _graph_requested(user_query):
+            chart_message = _MISSING_GRAPH_DATA_MESSAGE
+        elif analysis.get("chart") is not None:
+            try:
+                chart = build_chart_spec(dataset, analysis["chart"])
+            except DatasetError as error:
+                chart_message = f"Graph not generated: {error}"
+
+        illustration_plan = None
+        visual_message = chart_message
+        try:
+            illustration_plan = self._normalize_illustration_plan(
+                analysis.get("illustration")
+            )
+        except DatasetError as error:
+            logger.warning("Analyst returned an invalid illustration plan: %s", error)
+            visual_message = "The requested illustration could not be prepared; the text answer is still available."
+
+        return chart, illustration_plan, visual_message
+
+    def process_query(self, user_query, dataset=None, progress_callback=None):
         """Main processing pipeline"""
 
-        if not requires_full_pipeline(user_query):
-            started_at = time.perf_counter()
+        if _is_identity_query(user_query):
+            return PipelineResult(
+                query=user_query,
+                final_output="I'm ThinkTank, the AI assistant in this app.",
+                success=True,
+            )
+
+        started_at = time.perf_counter()
+
+        def kickoff_stage(stage, crew):
+            stage_started_at = time.perf_counter()
+            if progress_callback:
+                progress_callback({"stage": stage, "status": "running"})
+            try:
+                result = _kickoff_with_transient_retry(crew, stage)
+            except Exception:
+                elapsed = time.perf_counter() - stage_started_at
+                logger.info("%s stage failed in %.2fs", stage, elapsed)
+                if progress_callback:
+                    progress_callback({
+                        "stage": stage,
+                        "status": "failed",
+                        "elapsed_seconds": elapsed,
+                    })
+                raise
+            elapsed = time.perf_counter() - stage_started_at
+            logger.info("%s stage completed in %.2fs", stage, elapsed)
+            if progress_callback:
+                progress_callback({
+                    "stage": stage,
+                    "status": "completed",
+                    "elapsed_seconds": elapsed,
+                })
+            return result
+
+        if not requires_full_pipeline(user_query, dataset):
             quick_task = create_quick_response_task(self.quick_response_agent, user_query)
             quick_crew = Crew(
                 agents=[self.quick_response_agent],
@@ -337,13 +659,15 @@ class ThinkTank:
                 verbose=False,
                 max_rpm=10,
             )
-            quick_result = quick_crew.kickoff()
-            quick_output = str(quick_result).strip() if quick_result is not None else ""
+            quick_result = kickoff_stage("Quick response", quick_crew)
+            final_output = str(quick_result).strip() if quick_result is not None else ""
+            if not final_output:
+                raise RuntimeError("The model returned an empty response. Check the selected model and API key, then try again.")
             return PipelineResult(
                 query=user_query,
-                final_output=quick_output,
+                final_output=final_output,
                 elapsed_seconds=time.perf_counter() - started_at,
-                success=bool(quick_output),
+                success=True,
             )
 
         # Phase 1: Planning
@@ -354,28 +678,42 @@ class ThinkTank:
             verbose=True,
             max_rpm=10
         )
-        plan_result = crew_plan.kickoff()
+        plan_result = kickoff_stage("Planning", crew_plan)
 
         # Phase 2: Research
-        research_task = create_research_task(self.researcher, plan_result)
+        research_task = create_research_task(
+            self.researcher,
+            plan_result,
+            user_query,
+            dataset=dataset,
+        )
         crew_research = Crew(
             agents=[self.researcher],
             tasks=[research_task],
             verbose=True,
             max_rpm=10
         )
-        research_result = crew_research.kickoff()
+        research_result = kickoff_stage("Research", crew_research)
 
         # Phase 3: Execution with iterative critique
         max_attempts = Config.MAX_REVISION_ATTEMPTS
         attempt = 0
         approved_draft = None
+        chart_spec = None
+        illustration_plan = None
+        visual_message = None
+        visual_analysis_required = _visual_analysis_required(user_query, dataset)
+        visual_analysis_done = False
 
         while attempt < max_attempts:
             # Execute
             execution_task = create_execution_task(
                 self.executor,
-                research_result
+                research_result,
+                query=user_query,
+                plan=plan_result,
+                previous_draft=draft if attempt else None,
+                critique=critique if attempt else None,
             )
             crew_execute = Crew(
                 agents=[self.executor],
@@ -383,17 +721,41 @@ class ThinkTank:
                 verbose=True,
                 max_rpm=10
             )
-            draft = crew_execute.kickoff()
+            draft = kickoff_stage("Execution", crew_execute)
+
+            if visual_analysis_required and not visual_analysis_done:
+                try:
+                    chart_spec, illustration_plan, visual_message = self._analyze_visuals(
+                        draft,
+                        user_query,
+                        dataset,
+                        kickoff_stage,
+                    )
+                except (DatasetError, RuntimeError, ValueError) as error:
+                    logger.warning("Visual analysis was unavailable: %s", type(error).__name__)
+                    chart_spec = None
+                    illustration_plan = None
+                    visual_message = "Visual analysis was unavailable; the text answer is still available."
+                visual_analysis_done = True
+            elif dataset is None and _graph_requested(user_query):
+                visual_message = _MISSING_GRAPH_DATA_MESSAGE
 
             # Critique
-            critique_task = create_critique_task(self.critic, draft)
+            critique_task = create_critique_task(
+                self.critic,
+                draft,
+                query=user_query,
+                research=research_result,
+                dataset=dataset,
+                chart_spec=chart_spec,
+            )
             crew_critique = Crew(
                 agents=[self.critic],
                 tasks=[critique_task],
                 verbose=True,
                 max_rpm=10
             )
-            critique = crew_critique.kickoff()
+            critique = kickoff_stage(f"Critique attempt {attempt + 1}", crew_critique)
 
             # Extract score
             score = self._extract_score(critique)
@@ -408,10 +770,12 @@ class ThinkTank:
         if not approved_draft:
             approved_draft = draft  # Use last attempt
 
-        # Phase 4: Orchestration
         orchestration_task = create_orchestration_task(
             self.orchestrator,
-            approved_draft
+            approved_draft,
+            query=user_query,
+            critique=critique,
+            chart_spec=chart_spec,
         )
         crew_final = Crew(
             agents=[self.orchestrator],
@@ -419,7 +783,10 @@ class ThinkTank:
             verbose=True,
             max_rpm=10
         )
-        final_result = crew_final.kickoff()
+        final_result = kickoff_stage("Orchestrator", crew_final)
+        final_output = str(final_result).strip() if final_result is not None else ""
+        if not final_output:
+            raise RuntimeError("The model returned an empty response. Check the selected model and API key, then try again.")
 
         # Create PipelineResult with all pipeline data
         pipeline_result = PipelineResult(
@@ -430,9 +797,12 @@ class ThinkTank:
             critique=critique,
             final_score=score,
             revision_count=attempt,
-            final_output=final_result,
-            elapsed_seconds=0.0,  # Would need timing implementation
-            success=True
+            final_output=final_output,
+            elapsed_seconds=time.perf_counter() - started_at,
+            success=True,
+            chart=chart_spec,
+            illustration_plan=illustration_plan,
+            visual_message=visual_message,
         )
 
         return pipeline_result
@@ -462,29 +832,19 @@ class ThinkTank:
                 timeout=90,
                 api_key=api_key
             )
-        elif self.provider == "omniroute":
+        elif self.provider == "openrouter":
             return LLM(
-                model=f"openai/{self.model}",
-                base_url=Config.OMNIROUTE_BASE_URL,
+                model=f"openrouter/{self.model}",
+                base_url=Config.OPENROUTER_BASE_URL,
                 temperature=Config.TEMPERATURE,
                 max_tokens=Config.MAX_TOKENS,
-                timeout=90,
-                api_key=api_key
-            )
-        elif self.provider == "meta-model-api":
-            return LLM(
-                model=f"openai/{self.model}",
-                base_url=Config.META_MODEL_API_BASE_URL,
-                temperature=Config.TEMPERATURE,
-                max_tokens=max(Config.MAX_TOKENS, 8192),
-                reasoning_effort="minimal",
                 timeout=90,
                 api_key=api_key
             )
         else:
             raise ValueError(
                 f"Unsupported provider '{self.provider}'. "
-                "ThinkTank supports 'google-gemini', 'nvidia-nim', 'omniroute', and 'meta-model-api'."
+                "ThinkTank supports 'google-gemini', 'nvidia-nim', and 'openrouter'."
             )
 
     def _get_provider_api_key(self):
@@ -495,10 +855,8 @@ class ThinkTank:
             return Config.GOOGLE_API_KEY
         elif self.provider == "nvidia-nim":
             return Config.NVIDIA_API_KEY
-        elif self.provider == "omniroute":
-            return Config.OMNIROUTE_API_KEY
-        elif self.provider == "meta-model-api":
-            return Config.META_MODEL_API_KEY
+        elif self.provider == "openrouter":
+            return Config.OPENROUTER_API_KEY
         return None
 
     def _extract_score(self, critique_text):
@@ -523,7 +881,7 @@ def main():
     print("=" * 60)
 
     thinktank = ThinkTank()
-    providers = {"google-gemini", "nvidia-nim", "omniroute", "meta-model-api"}
+    providers = {"google-gemini", "nvidia-nim", "openrouter"}
     model_catalogs = {}
 
     while True:
